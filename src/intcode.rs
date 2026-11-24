@@ -4,11 +4,20 @@ use atoi_simd::parse;
 use hashbrown::HashMap;
 use nohash::BuildNoHashHasher;
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ParameterMode {
     Direct,
     Immediate,
     Relative,
+}
+
+struct State<'a> {
+    pub current_pos: usize,
+    pub first_parameter_mode: ParameterMode,
+    pub second_parameter_mode: ParameterMode,
+    pub third_parameter_mode: ParameterMode,
+    pub stop_on_output: bool,
+    pub keep_going: &'a mut bool,
 }
 
 impl ParameterMode {
@@ -17,7 +26,7 @@ impl ParameterMode {
             "0" => ParameterMode::Direct,
             "1" => ParameterMode::Immediate,
             "2" => ParameterMode::Relative,
-            _ => panic!("Not a valid paramter {code}"),
+            _ => panic!("Not a valid parameter {code}"),
         }
     }
 }
@@ -28,7 +37,7 @@ impl From<i64> for ParameterMode {
             0 => ParameterMode::Direct,
             1 => ParameterMode::Immediate,
             2 => ParameterMode::Relative,
-            _ => panic!("Not a valid paramter {value}"),
+            _ => panic!("Not a valid parameter {value}"),
         }
     }
 }
@@ -73,7 +82,7 @@ impl IntCode {
         }
     }
     pub fn get_last_output(&self) -> i64 {
-        *self.output.iter().last().unwrap()
+        *self.output.last().unwrap()
     }
 
     pub fn get_value_at(&mut self, idx: usize, parameter_mode: ParameterMode) -> i64 {
@@ -99,98 +108,125 @@ impl IntCode {
         self.quit
     }
 
+    /// Shared shape of the four-wide instructions: reads the first two parameters, combines them
+    /// with `op`, and writes the result to the address given by the third parameter.
+    fn step_binary(&mut self, state: &State, op: impl FnOnce(i64, i64) -> i64) {
+        let value_a = self.get_value_at(state.current_pos + 1, state.first_parameter_mode);
+        let value_b = self.get_value_at(state.current_pos + 2, state.second_parameter_mode);
+        let value_idx_c =
+            self.get_literal_value_at(state.current_pos + 3, state.third_parameter_mode);
+        self.data.insert(value_idx_c as usize, op(value_a, value_b));
+        self.current_pos += 4;
+    }
+
+    /// Shared shape of the two jumps: if `should_jump` holds for the first parameter, it sets the
+    /// instruction pointer to the value from the second parameter. Otherwise, it does nothing.
+    fn step_jump_if(&mut self, state: &State, should_jump: impl FnOnce(i64) -> bool) {
+        let value_a = self.get_value_at(state.current_pos + 1, state.first_parameter_mode);
+        if should_jump(value_a) {
+            self.current_pos =
+                self.get_value_at(state.current_pos + 2, state.second_parameter_mode) as usize;
+        } else {
+            self.current_pos += 3;
+        }
+    }
+
+    /// add - stores the sum of the first two parameters in the position given by the third parameter.
+    fn step_add(&mut self, state: &State) {
+        self.step_binary(state, |a, b| a + b);
+    }
+
+    /// multiply - stores the product of the first two parameters in the position given by the third parameter.
+    fn step_mult(&mut self, state: &State) {
+        self.step_binary(state, |a, b| a * b);
+    }
+
+    /// input - stores the next queued input in the position given by the first parameter. With
+    /// nothing queued it pauses instead, without advancing, until `add_input` supplies the value.
+    fn step_input(&mut self, state: &mut State) {
+        let value_a = self.get_literal_value_at(state.current_pos + 1, state.first_parameter_mode);
+        if let Some(input) = self.input.pop_front() {
+            self.data.insert(value_a as usize, input);
+            self.current_pos += 2;
+        } else {
+            *state.keep_going = false;
+            self.waiting_for_input = Some(value_a);
+        }
+    }
+
+    /// output - outputs the value of the first parameter, pausing afterwards if `stop_on_output` is set.
+    fn step_output(&mut self, state: &mut State) {
+        let value_a = self.get_value_at(state.current_pos + 1, state.first_parameter_mode);
+        self.output.push(value_a);
+        self.current_pos += 2;
+        if state.stop_on_output {
+            *state.keep_going = false;
+        }
+    }
+
+    /// jump-if-true - if the first parameter is non-zero, it sets the instruction pointer to the value from the second parameter. Otherwise, it does nothing.
+    fn step_jump_if_true(&mut self, state: &State) {
+        self.step_jump_if(state, |value| value != 0);
+    }
+
+    /// jump-if-false - if the first parameter is zero, it sets the instruction pointer to the value from the second parameter. Otherwise, it does nothing.
+    fn step_jump_if_false(&mut self, state: &State) {
+        self.step_jump_if(state, |value| value == 0);
+    }
+
+    /// less-than - if the first parameter is less than the second parameter, it stores 1 in the position given by the third parameter. Otherwise, it stores 0.
+    fn step_less_than(&mut self, state: &State) {
+        self.step_binary(state, |a, b| i64::from(a < b));
+    }
+
+    /// equals - if the first parameter is equal to the second parameter, it stores 1 in the position given by the third parameter. Otherwise, it stores 0.
+    fn step_equals(&mut self, state: &State) {
+        self.step_binary(state, |a, b| i64::from(a == b));
+    }
+
+    /// adjust-relative-base - adds the value of the first parameter to the relative base.
+    fn step_adjust_relative_base(&mut self, state: &State) {
+        let value_a = self.get_value_at(state.current_pos + 1, state.first_parameter_mode);
+        self.relative_base += value_a;
+        self.current_pos += 2;
+    }
+
+    /// halt - marks the program as finished and stops the loop.
+    fn step_halt(&mut self, state: &mut State) {
+        self.quit = true;
+        *state.keep_going = false;
+    }
+
+    /// Runs instructions until the program halts, needs input that isn't queued, or (with
+    /// `stop_on_output`) produces an output. It only returns once it has stopped, so the result
+    /// is always `false`.
     pub fn process_step(&mut self, stop_on_output: bool) -> bool {
         let mut keep_going = true;
 
         while keep_going {
             let (opcode, first_parameter_mode, second_parameter_mode, third_parameter_mode) =
-                parse_opcode(self.data.get(&self.current_pos).unwrap());
-            let current_pos = self.current_pos;
+                parse_opcode(self.data[&self.current_pos]);
+
+            let mut state = State {
+                current_pos: self.current_pos,
+                first_parameter_mode,
+                second_parameter_mode,
+                third_parameter_mode,
+                stop_on_output,
+                keep_going: &mut keep_going,
+            };
 
             match opcode {
-                1 => {
-                    let value_a = self.get_value_at(current_pos + 1, first_parameter_mode);
-                    let value_b = self.get_value_at(current_pos + 2, second_parameter_mode);
-                    let value_idx_c =
-                        self.get_literal_value_at(current_pos + 3, third_parameter_mode);
-                    self.data.insert(value_idx_c as usize, value_a + value_b);
-                    self.current_pos += 4;
-                }
-                2 => {
-                    let value_a = self.get_value_at(current_pos + 1, first_parameter_mode);
-                    let value_b = self.get_value_at(current_pos + 2, second_parameter_mode);
-                    let value_idx_c =
-                        self.get_literal_value_at(current_pos + 3, third_parameter_mode);
-                    self.data.insert(value_idx_c as usize, value_a * value_b);
-                    self.current_pos += 4;
-                }
-                3 => {
-                    let value_a = self.get_literal_value_at(current_pos + 1, first_parameter_mode);
-                    if let Some(input) = self.input.pop_front() {
-                        self.data.insert(value_a as usize, input);
-                        self.current_pos += 2;
-                    } else {
-                        keep_going = false;
-                        self.waiting_for_input = Some(value_a);
-                    }
-                }
-                4 => {
-                    let value_a = self.get_value_at(current_pos + 1, first_parameter_mode);
-                    self.output.push(value_a);
-                    self.current_pos += 2;
-                    if stop_on_output {
-                        keep_going = false;
-                    }
-                }
-                // jump-if-true - if the first parameter is non-zero, it sets the instruction pointer to the value from the second parameter. Otherwise, it does nothing.
-                5 => {
-                    let value_a = self.get_value_at(current_pos + 1, first_parameter_mode);
-                    if value_a != 0 {
-                        self.current_pos =
-                            self.get_value_at(current_pos + 2, second_parameter_mode) as usize;
-                    } else {
-                        self.current_pos += 3;
-                    }
-                }
-                // jump-if-false
-                6 => {
-                    let value_a = self.get_value_at(current_pos + 1, first_parameter_mode);
-                    if value_a == 0 {
-                        self.current_pos =
-                            self.get_value_at(current_pos + 2, second_parameter_mode) as usize;
-                    } else {
-                        self.current_pos += 3;
-                    }
-                }
-                // less than
-                7 => {
-                    let value_a = self.get_value_at(current_pos + 1, first_parameter_mode);
-                    let value_b = self.get_value_at(current_pos + 2, second_parameter_mode);
-                    let value_c = self.get_literal_value_at(current_pos + 3, third_parameter_mode);
-                    let value = if value_a < value_b { 1 } else { 0 };
-                    self.data.insert(value_c as usize, value);
-                    self.current_pos += 4;
-                }
-                8 => {
-                    let value_a = self.get_value_at(current_pos + 1, first_parameter_mode);
-                    let value_b = self.get_value_at(current_pos + 2, second_parameter_mode);
-                    let value_c = self.get_literal_value_at(current_pos + 3, third_parameter_mode);
-                    let value = if value_a == value_b { 1 } else { 0 };
-                    self.data.insert(value_c as usize, value);
-                    self.current_pos += 4;
-                }
-                9 => {
-                    let value_a = self.get_value_at(current_pos + 1, first_parameter_mode);
-                    self.relative_base += value_a;
-                    self.current_pos += 2;
-                }
-                99 => {
-                    self.quit = true;
-                    keep_going = false;
-                }
-                _ => {
-                    unreachable!("Should not have hit here")
-                }
+                Opcode::Add => self.step_add(&state),
+                Opcode::Mult => self.step_mult(&state),
+                Opcode::Input => self.step_input(&mut state),
+                Opcode::Output => self.step_output(&mut state),
+                Opcode::JumpIfTrue => self.step_jump_if_true(&state),
+                Opcode::JumpIfFalse => self.step_jump_if_false(&state),
+                Opcode::LessThan => self.step_less_than(&state),
+                Opcode::Equals => self.step_equals(&state),
+                Opcode::AdjustRelativeBase => self.step_adjust_relative_base(&state),
+                Opcode::Halt => self.step_halt(&mut state),
             }
         }
 
@@ -198,31 +234,49 @@ impl IntCode {
     }
 
     pub fn process(&mut self, stop_on_output: bool) {
-        let mut keep_going = true;
+        self.process_step(stop_on_output);
+    }
+}
 
-        while keep_going {
-            keep_going = self.process_step(stop_on_output)
+/// The instruction selected by the two low decimal digits of an instruction value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Opcode {
+    Add,
+    Mult,
+    Input,
+    Output,
+    JumpIfTrue,
+    JumpIfFalse,
+    LessThan,
+    Equals,
+    AdjustRelativeBase,
+    Halt,
+}
+
+impl From<i64> for Opcode {
+    fn from(value: i64) -> Self {
+        match value {
+            1 => Opcode::Add,
+            2 => Opcode::Mult,
+            3 => Opcode::Input,
+            4 => Opcode::Output,
+            5 => Opcode::JumpIfTrue,
+            6 => Opcode::JumpIfFalse,
+            7 => Opcode::LessThan,
+            8 => Opcode::Equals,
+            9 => Opcode::AdjustRelativeBase,
+            99 => Opcode::Halt,
+            _ => panic!("Not a valid opcode {value}"),
         }
     }
 }
 
-fn parse_opcode(n: &i64) -> (usize, ParameterMode, ParameterMode, ParameterMode) {
-    let opcode = (n % 100) as usize;
-
-    let first_mode_val = (n / 100) % 10;
-    let first_parameter_mode = ParameterMode::from(first_mode_val);
-
-    let second_mode_val = (n / 1000) % 10;
-    let second_parameter_mode = ParameterMode::from(second_mode_val);
-
-    let third_mode_val = (n / 10000) % 10;
-    let third_parameter_mode = ParameterMode::from(third_mode_val);
-
+fn parse_opcode(n: i64) -> (Opcode, ParameterMode, ParameterMode, ParameterMode) {
     (
-        opcode,
-        first_parameter_mode,
-        second_parameter_mode,
-        third_parameter_mode,
+        Opcode::from(n % 100),
+        ParameterMode::from((n / 100) % 10),
+        ParameterMode::from((n / 1000) % 10),
+        ParameterMode::from((n / 10000) % 10),
     )
 }
 
@@ -410,18 +464,18 @@ mod tests {
     #[test]
     fn test_parse_opcode() {
         assert_eq!(
-            parse_opcode(&1002),
+            parse_opcode(1002),
             (
-                2,
+                Opcode::Mult,
                 ParameterMode::Direct,
                 ParameterMode::Immediate,
                 ParameterMode::Direct
             )
         );
         assert_eq!(
-            parse_opcode(&1101),
+            parse_opcode(1101),
             (
-                1,
+                Opcode::Add,
                 ParameterMode::Immediate,
                 ParameterMode::Immediate,
                 ParameterMode::Direct
