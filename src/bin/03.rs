@@ -2,7 +2,7 @@ advent_of_code::solution!(3);
 
 use anyhow::Result;
 use atoi_simd::parse;
-use terminal_size::{terminal_size, Height, Width};
+use terminal_size::{Height, Width, terminal_size};
 
 use std::str::FromStr;
 
@@ -54,7 +54,7 @@ impl FromStr for Instruction {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let (dir, dist) = s.split_at(1);
         let direction = dir.parse()?;
-        let distance = parse(dist.as_bytes()).unwrap();
+        let distance = parse::<u32, false, false>(dist.as_bytes()).unwrap();
         Ok(Instruction {
             direction,
             distance,
@@ -235,11 +235,7 @@ pub fn part_two(input: &str) -> Option<u64> {
     grid.iter()
         .filter_map(
             |(_, (a, b))| {
-                if *a > 0 && *b > 0 {
-                    Some(a + b)
-                } else {
-                    None
-                }
+                if *a > 0 && *b > 0 { Some(a + b) } else { None }
             },
         )
         .min()

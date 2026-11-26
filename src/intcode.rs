@@ -57,7 +57,7 @@ impl IntCode {
         let data = data
             .trim()
             .split(',')
-            .filter_map(|s| parse(s.as_bytes()).ok())
+            .filter_map(|s| parse::<i64, false, false>(s.as_bytes()).ok())
             .enumerate()
             .collect();
 
@@ -395,7 +395,9 @@ mod tests {
 
         assert_eq!(
             ic.output,
-            vec![109, 1, 204, -1, 1001, 100, 1, 100, 1008, 100, 16, 101, 1006, 101, 0, 99]
+            vec![
+                109, 1, 204, -1, 1001, 100, 1, 100, 1008, 100, 16, 101, 1006, 101, 0, 99
+            ]
         );
     }
 

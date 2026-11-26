@@ -1,6 +1,6 @@
 use std::str::FromStr;
 
-use atoi_simd::parse;
+use atoi_simd::parse_pos;
 
 advent_of_code::solution!(4);
 
@@ -17,7 +17,7 @@ impl FromStr for Password {
         if len != 6 {
             return Err(());
         }
-        let num: usize = parse(s.as_bytes()).map_err(|_| ())?;
+        let num: usize = parse_pos::<usize, false>(s.as_bytes()).map_err(|_| ())?;
         if !(100000..=999999).contains(&num) {
             return Err(());
         }
@@ -127,8 +127,8 @@ impl Password {
 
 pub fn part_one(input: &str) -> Option<usize> {
     let range = input.trim().split_once('-')?;
-    let start: usize = parse(range.0.as_bytes()).ok()?;
-    let end: usize = parse(range.1.as_bytes()).ok()?;
+    let start: usize = parse_pos::<usize, false>(range.0.as_bytes()).ok()?;
+    let end: usize = parse_pos::<usize, false>(range.1.as_bytes()).ok()?;
     Some(
         (start..=end)
             .filter_map(|n| Password::try_from(n).ok())
@@ -139,8 +139,8 @@ pub fn part_one(input: &str) -> Option<usize> {
 
 pub fn part_two(input: &str) -> Option<usize> {
     let range = input.trim().split_once('-')?;
-    let start: usize = parse(range.0.as_bytes()).ok()?;
-    let end: usize = parse(range.1.as_bytes()).ok()?;
+    let start: usize = parse_pos::<usize, false>(range.0.as_bytes()).ok()?;
+    let end: usize = parse_pos::<usize, false>(range.1.as_bytes()).ok()?;
     Some(
         (start..=end)
             .filter_map(|n| Password::try_from(n).ok())
